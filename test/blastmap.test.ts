@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import { renderAgentsBlueprint, renderArchitectureSvg, renderDiffMarkdown } from '../src/generators.js';
 import { analyzeDiffImpact, analyzeRepository, computeBlastRadius } from '../src/graph.js';
 import { startExplorerServer } from '../src/server.js';
+import { renderExplorerHtml } from '../src/ui.js';
 
 function createFixtureRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blastmap-fixture-'));
@@ -111,6 +112,21 @@ describe('blastmap static graph, blast radius, cycles & generators', () => {
       assert.ok((await agentsRes.text()).includes('Architecture Blueprint'));
     } finally {
       await running.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders a Download SVG button in the explorer that saves <repo>-architecture.svg', () => {
+    const dir = createFixtureRepo();
+    try {
+      const graph = analyzeRepository(dir);
+      const html = renderExplorerHtml(graph);
+      assert.ok(html.includes('id="downloadSvg"'), 'explorer must have a Download SVG button');
+      assert.ok(html.includes('Download SVG'));
+      assert.ok(html.includes("new Blob([archSvg], { type: 'image/svg+xml' })"));
+      assert.ok(html.includes("a.download = graph.repoName + '-architecture.svg'"));
+      assert.ok(html.includes('URL.createObjectURL'));
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -112,7 +112,10 @@ export function renderExplorerHtml(graph: RepoGraph): string {
       <div id="view-svg" class="hidden">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <span class="stat-k">README-ready Isometric Architecture SVG</span>
-          <button class="tab on" id="copySvg" type="button">Copy SVG</button>
+          <span style="display:flex;gap:8px;">
+            <button class="tab on" id="copySvg" type="button">Copy SVG</button>
+            <button class="tab on" id="downloadSvg" type="button">Download SVG</button>
+          </span>
         </div>
         <div id="svgPreview" style="border-radius:14px;overflow:hidden;border:1px solid var(--line);"></div>
       </div>
@@ -281,6 +284,20 @@ export function renderExplorerHtml(graph: RepoGraph): string {
     navigator.clipboard && navigator.clipboard.writeText(archSvg);
     this.textContent = 'Copied!';
     setTimeout(function() { document.getElementById('copySvg').textContent = 'Copy SVG'; }, 1400);
+  });
+
+  document.getElementById('downloadSvg').addEventListener('click', function() {
+    var blob = new Blob([archSvg], { type: 'image/svg+xml' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = graph.repoName + '-architecture.svg';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    this.textContent = 'Downloaded!';
+    setTimeout(function() { document.getElementById('downloadSvg').textContent = 'Download SVG'; }, 1400);
   });
 
   renderStack('');
