@@ -60,6 +60,43 @@ describe('blastmap static graph, blast radius, cycles & generators', () => {
     }
   });
 
+  it('resolves tsconfig paths and baseUrl from the importing project', () => {
+    const dir = createFixtureRepo();
+    try {
+      fs.writeFileSync(path.join(dir, 'tsconfig.json'), `{
+        // Keep comment markers inside quoted keys and values.
+        "compilerOptions": {
+          "baseUrl": "src",
+          "paths": {
+            "@/*": ["missing/*", "core/*"],
+            "@/db/*": ["db/*"], /* more specific */
+            "settings": ["config/env",],
+          },
+        },
+      }`);
+      fs.writeFileSync(path.join(dir, 'src/server.ts'), [
+        "import { queryUser } from '@/db/store.js';",
+        "import { verifySession } from '@/auth';",
+        "import { PORT } from 'settings';",
+        "import { handleUser } from 'routes/users';",
+        "import { external } from 'unmapped-package';",
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'test/tsconfig.json'),
+        '{"compilerOptions":{"paths":{"@/*":["../src/config/*"]}}}');
+      fs.writeFileSync(path.join(dir, 'test/auth.test.ts'), "import { PORT } from '@/env';");
+
+      const { edges } = analyzeRepository(dir);
+      const targets = (from: string) =>
+        edges.filter((edge) => edge.from === from).map((edge) => edge.to).sort();
+      assert.deepEqual(targets('src/server.ts'), [
+        'src/config/env.ts', 'src/core/auth.ts', 'src/db/store.ts', 'src/routes/users.ts',
+      ]);
+      assert.deepEqual(targets('test/auth.test.ts'), ['src/config/env.ts']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('generates valid XML isometric architecture SVG, AGENTS.md blueprint, and PR diff markdown', () => {
     const dir = createFixtureRepo();
     try {
