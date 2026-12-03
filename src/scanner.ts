@@ -181,31 +181,92 @@ function extractRawImports(source: string, lang: LanguageId): RawImport[] {
   return out;
 }
 
+interface ImportPaths {
+  directory: string;
+  hasBaseUrl: boolean;
+  paths: Array<[string, string[]]>;
+}
+
+function readImportPaths(dir: string, root: string): ImportPaths | undefined {
+  try {
+    const source = fs.readFileSync(path.join(dir, 'tsconfig.json'), 'utf8');
+    // Match quoted strings first so comment markers and commas in paths stay intact.
+    const json = source.trimStart()
+      .replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+        (token) => token.startsWith('/') ? ' ' : token)
+      .replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (token) => token === ',' ? '' : token);
+    const options = JSON.parse(json)?.compilerOptions;
+    if (!options) return undefined;
+    const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : undefined;
+    const directory = toPosix(path.relative(root, path.resolve(dir, baseUrl ?? '.')));
+    const paths = Object.entries(options.paths ?? {})
+      .filter((entry): entry is [string, string[]] =>
+        Array.isArray(entry[1]) && entry[1].every((target) => typeof target === 'string'));
+    // Exact aliases win, then the wildcard with the longest matching prefix.
+    const priority = (pattern: string) => pattern.includes('*') ? pattern.indexOf('*') : Infinity;
+    paths.sort(([a], [b]) => priority(b) - priority(a));
+    return { directory, hasBaseUrl: baseUrl !== undefined, paths };
+  } catch {
+    return undefined;
+  }
+}
+
+function* jsImportTargets(
+  fromDir: string,
+  specifier: string,
+  config?: ImportPaths,
+): Iterable<string> {
+  if (specifier.startsWith('.')) {
+    yield path.posix.join(fromDir, specifier);
+    return;
+  }
+  if (!config || path.posix.isAbsolute(specifier)) return;
+  for (const [pattern, targets] of config.paths) {
+    const [prefix, suffix, extra] = pattern.split('*');
+    if (extra !== undefined) continue;
+    let capture = '';
+    if (suffix === undefined) {
+      if (pattern !== specifier) continue;
+    } else {
+      if (
+        !specifier.startsWith(prefix) || !specifier.endsWith(suffix) ||
+        specifier.length < prefix.length + suffix.length
+      ) continue;
+      capture = specifier.slice(prefix.length, specifier.length - suffix.length);
+    }
+    for (const target of targets) {
+      yield path.posix.join(config.directory, target.replace('*', () => capture));
+    }
+    break;
+  }
+  if (config.hasBaseUrl) yield path.posix.join(config.directory, specifier);
+}
+
 function resolveImport(
   fromId: string,
   lang: LanguageId,
   specifier: string,
   allFileSet: Set<string>,
+  config?: ImportPaths,
 ): string | null {
   const fromDir = path.posix.dirname(fromId);
 
   if (lang === 'typescript' || lang === 'javascript') {
-    if (!specifier.startsWith('.')) return null;
-    const rawTarget = path.posix.normalize(path.posix.join(fromDir, specifier));
+    for (const rawTarget of jsImportTargets(fromDir, specifier, config)) {
+      // Exact match
+      if (allFileSet.has(rawTarget)) return rawTarget;
 
-    // Exact match
-    if (allFileSet.has(rawTarget)) return rawTarget;
-
-    // TypeScript ESM convention: import './foo.js' -> resolves to './foo.ts' / './foo.tsx'
-    const strippedJs = rawTarget.replace(/\.(m|c)?jsx?$/, '');
-    const candidates = [
-      ...JS_TS_EXTENSIONS.map((ext) => `${strippedJs}${ext}`),
-      ...JS_TS_EXTENSIONS.map((ext) => `${rawTarget}${ext}`),
-      ...JS_TS_EXTENSIONS.map((ext) => `${rawTarget}/index${ext}`),
-      ...JS_TS_EXTENSIONS.map((ext) => `${strippedJs}/index${ext}`),
-    ];
-    for (const c of candidates) {
-      if (allFileSet.has(c)) return c;
+      // TypeScript ESM convention: import './foo.js' -> resolves to './foo.ts' / './foo.tsx'
+      const strippedJs = rawTarget.replace(/\.(m|c)?jsx?$/, '');
+      const candidates = [
+        ...JS_TS_EXTENSIONS.map((ext) => `${strippedJs}${ext}`),
+        ...JS_TS_EXTENSIONS.map((ext) => `${rawTarget}${ext}`),
+        ...JS_TS_EXTENSIONS.map((ext) => `${rawTarget}/index${ext}`),
+        ...JS_TS_EXTENSIONS.map((ext) => `${strippedJs}/index${ext}`),
+      ];
+      for (const c of candidates) {
+        if (allFileSet.has(c)) return c;
+      }
     }
     return null;
   }
@@ -287,9 +348,9 @@ export function scanRepositoryFiles(
 ): { nodes: FileNode[]; edges: DependencyEdge[] } {
   const resolvedRoot = path.resolve(rootDir);
   const maxFiles = options.maxFiles ?? 600;
-  const relFiles: Array<{ rel: string; full: string; lang: LanguageId }> = [];
+  const relFiles: Array<{ rel: string; full: string; lang: LanguageId; config?: ImportPaths }> = [];
 
-  const walk = (dir: string) => {
+  const walk = (dir: string, config?: ImportPaths) => {
     if (relFiles.length >= maxFiles) return;
     let entries: fs.Dirent[];
     try {
@@ -297,19 +358,22 @@ export function scanRepositoryFiles(
     } catch {
       return;
     }
+    if (entries.some((entry) => entry.isFile() && entry.name === 'tsconfig.json')) {
+      config = readImportPaths(dir, resolvedRoot);
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (relFiles.length >= maxFiles) return;
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-        walk(path.join(dir, entry.name));
+        walk(path.join(dir, entry.name), config);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
         const lang = EXT_TO_LANG[ext];
         if (!lang) continue;
         const full = path.join(dir, entry.name);
         const rel = toPosix(path.relative(resolvedRoot, full));
-        relFiles.push({ rel, full, lang });
+        relFiles.push({ rel, full, lang, config });
       }
     }
   };
@@ -348,7 +412,7 @@ export function scanRepositoryFiles(
     });
 
     for (const raw of extractRawImports(source, item.lang)) {
-      const target = resolveImport(item.rel, item.lang, raw.specifier, fileSet);
+      const target = resolveImport(item.rel, item.lang, raw.specifier, fileSet, item.config);
       if (!target || target === item.rel) continue;
       const key = `${item.rel}->${target}`;
       if (edgeKeys.has(key)) continue;
