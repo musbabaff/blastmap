@@ -168,3 +168,83 @@ describe('blastmap static graph, blast radius, cycles & generators', () => {
     }
   });
 });
+
+describe('JVM source scanning', () => {
+  it('tracks ordinary Java and Kotlin imports across source roots', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blastmap-jvm-'));
+    const catalog = 'library/src/main/java/sample/catalog/Catalog.java';
+    const pricing = 'library/src/main/kotlin/sample/pricing/Price.kt';
+    const report = 'app/src/main/kotlin/sample/report/Report.kt';
+    const javaApp = 'app/src/main/java/sample/app/App.java';
+    const sources = {
+      [catalog]: [
+        'package sample.catalog;',
+        'public final class Catalog {}',
+        'class PackageHelper {}',
+      ],
+      [pricing]: [
+        'package sample.pricing',
+        'import sample.catalog.Catalog',
+        'data class Price(val cents: Int)',
+        'internal fun samplePrice() = Price(100)',
+      ],
+      [report]: [
+        'package sample.report',
+        'import sample.pricing.Price as ReportPrice',
+        'import sample.external.Missing',
+        '// import sample.catalog.Catalog',
+        'object Report',
+      ],
+      [javaApp]: [
+        'package sample.app;',
+        'import sample.pricing.Price;',
+        'import static sample.catalog.Catalog.*;',
+        'import sample.catalog.*;',
+        '/* import sample.report.Report; */',
+        'public class App {}',
+      ],
+    };
+
+    try {
+      for (const [file, source] of Object.entries(sources)) {
+        const full = path.join(dir, file);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, source.join('\n'));
+      }
+      const graph = analyzeRepository(dir);
+      const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+      assert.equal(nodes.size, 4);
+      assert.equal(nodes.get(catalog)?.language, 'java');
+      assert.deepEqual(nodes.get(catalog)?.exports, ['Catalog']);
+      assert.equal(nodes.get(pricing)?.language, 'kotlin');
+      assert.deepEqual(nodes.get(pricing)?.exports, ['Price']);
+      assert.deepEqual(nodes.get(report)?.exports, ['Report']);
+
+      const targets = (from: string) =>
+        graph.edges.filter((edge) => edge.from === from).map((edge) => edge.to).sort();
+      assert.deepEqual(targets(javaApp), [catalog, pricing].sort());
+      assert.deepEqual(targets(pricing), [catalog]);
+      assert.deepEqual(targets(report), [pricing]);
+      assert.deepEqual(computeBlastRadius(graph, catalog).allImpacted.sort(), [javaApp, pricing, report].sort());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not guess a source file for an ambiguous JVM symbol', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blastmap-jvm-'));
+    try {
+      for (const sourceSet of ['main', 'test']) {
+        const rel = path.join(dir, 'src', sourceSet, 'java', 'sample');
+        fs.mkdirSync(rel, { recursive: true });
+        fs.writeFileSync(path.join(rel, 'Label.java'), 'package sample;\npublic class Label {}\n');
+      }
+      fs.writeFileSync(path.join(dir, 'View.kt'), 'package sample.app\nimport sample.Label\nclass View\n');
+      const graph = analyzeRepository(dir);
+      assert.equal(graph.nodes.length, 3);
+      assert.deepEqual(graph.edges, []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
