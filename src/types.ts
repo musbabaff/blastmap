@@ -1,6 +1,6 @@
 export type ArchLayer = 'entry' | 'route' | 'ui' | 'core' | 'data' | 'config' | 'test';
 
-export type LanguageId = 'typescript' | 'javascript' | 'python' | 'go' | 'rust';
+export type LanguageId = 'typescript' | 'javascript' | 'python' | 'go' | 'rust' | 'java' | 'kotlin';
 
 export interface FileNode {
   id: string;

@@ -35,6 +35,8 @@ const EXT_TO_LANG: Record<string, LanguageId> = {
   '.py': 'python',
   '.go': 'go',
   '.rs': 'rust',
+  '.java': 'java',
+  '.kt': 'kotlin',
 };
 
 const JS_TS_EXTENSIONS = ['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.cjs'];
@@ -112,6 +114,32 @@ function stripComments(source: string, lang: LanguageId): string {
     .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
 }
 
+function isJvm(lang: LanguageId): boolean {
+  return lang === 'java' || lang === 'kotlin';
+}
+
+function jvmDeclarations(clean: string, lang: LanguageId): string[] {
+  // This is a source scanner, not a compiler. Keep the index to ordinary
+  // unindented declarations, with no guess at nested or quoted identifiers.
+  const declarations = lang === 'java'
+    ? /^(?:(?:public|protected|private|abstract|final|sealed|non-sealed|strictfp) +)*(?:class|interface|enum|record|@interface) +([\w$]+)/gm
+    : /^(?:(?:public|internal|private|protected|actual|expect|abstract|open|sealed|data|enum|annotation|value|final|inline|suspend|const|tailrec|operator|infix|external) +)*(?:class|interface|object|typealias|fun|val|var) +([\w$]+)(?=\s|[<(:;=]|$)/gm;
+  return [...clean.matchAll(declarations)].map((match) => match[1]);
+}
+
+function indexJvmFile(index: Map<string, string | null>, source: string, lang: LanguageId, file: string): void {
+  const clean = stripComments(source, lang);
+  const pkg = clean.match(/^[ \t]*package[ \t]+([\w$]+(?:\.[\w$]+)*)[ \t]*(?:;|$)/m)?.[1];
+  if (!pkg) return;
+  for (const name of jvmDeclarations(clean, lang)) {
+    const key = `${pkg}.${name}`;
+    // Build systems can define the same class in multiple source sets.
+    // Do not attach a dependency to an arbitrary file in that case.
+    if (!index.has(key)) index.set(key, file);
+    else if (index.get(key) !== file) index.set(key, null);
+  }
+}
+
 function extractExports(source: string, lang: LanguageId): string[] {
   const found = new Set<string>();
   const clean = stripComments(source, lang);
@@ -132,6 +160,11 @@ function extractExports(source: string, lang: LanguageId): string[] {
     for (const m of clean.matchAll(/\bpub\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
       found.add(m[1]);
     }
+  } else if (isJvm(lang)) {
+    const nonPublic = lang === 'java'
+      ? /^(?!public[ \t])[^\n]*/gm
+      : /^(?:private|internal|protected)[ \t]+[^\n]*/gm;
+    for (const name of jvmDeclarations(clean.replace(nonPublic, ''), lang)) found.add(name);
   }
   return [...found].slice(0, 12);
 }
@@ -175,6 +208,16 @@ function extractRawImports(source: string, lang: LanguageId): RawImport[] {
     }
     for (const m of clean.matchAll(/^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;/gm)) {
       out.push({ specifier: `./${m[1]}`, kind: 'static' });
+    }
+  }
+
+  if (isJvm(lang)) {
+    for (const match of clean.matchAll(/^[ \t]*import[ \t]+(?:(static)[ \t]+)?([\w$]+(?:\.[\w$]+)*(?:\.\*)?)(?:[ \t]+as[ \t]+[\w$]+)?[ \t]*(?:;|$)/gm)) {
+      const [, staticKeyword, specifier] = match;
+      // A package wildcard cannot identify a specific dependency. A Java
+      // static wildcard, however, explicitly names its declaring type.
+      if (specifier.endsWith('.*') && !staticKeyword) continue;
+      out.push({ specifier: specifier.replace(/\.\*$/, ''), kind: 'static' });
     }
   }
 
@@ -247,7 +290,8 @@ function resolveImport(
   lang: LanguageId,
   specifier: string,
   allFileSet: Set<string>,
-  config?: ImportPaths,
+  config: ImportPaths | undefined,
+  jvmIndex: Map<string, string | null>,
 ): string | null {
   const fromDir = path.posix.dirname(fromId);
 
@@ -267,6 +311,15 @@ function resolveImport(
       for (const c of candidates) {
         if (allFileSet.has(c)) return c;
       }
+    }
+    return null;
+  }
+
+  if (isJvm(lang)) {
+    // Try the full qualified name first, then the declaring type for
+    // imports of members or nested types.
+    for (let name = specifier; name.includes('.'); name = name.slice(0, name.lastIndexOf('.'))) {
+      if (jvmIndex.has(name)) return jvmIndex.get(name) ?? null;
     }
     return null;
   }
@@ -386,10 +439,23 @@ export function scanRepositoryFiles(
   const edgeKeys = new Set<string>();
   const edges: DependencyEdge[] = [];
 
+  const jvmIndex = new Map<string, string | null>();
+  const jvmSources = new Map<string, string>();
   for (const item of relFiles) {
-    let source = '';
+    if (!isJvm(item.lang)) continue;
     try {
-      source = fs.readFileSync(item.full, 'utf8');
+      const source = fs.readFileSync(item.full, 'utf8');
+      indexJvmFile(jvmIndex, source, item.lang, item.rel);
+      jvmSources.set(item.rel, source);
+    } catch {
+      continue;
+    }
+  }
+
+  for (const item of relFiles) {
+    let source: string;
+    try {
+      source = jvmSources.get(item.rel) ?? fs.readFileSync(item.full, 'utf8');
     } catch {
       continue;
     }
@@ -412,7 +478,7 @@ export function scanRepositoryFiles(
     });
 
     for (const raw of extractRawImports(source, item.lang)) {
-      const target = resolveImport(item.rel, item.lang, raw.specifier, fileSet, item.config);
+      const target = resolveImport(item.rel, item.lang, raw.specifier, fileSet, item.config, jvmIndex);
       if (!target || target === item.rel) continue;
       const key = `${item.rel}->${target}`;
       if (edgeKeys.has(key)) continue;
